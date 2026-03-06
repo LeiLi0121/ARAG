@@ -1,0 +1,26 @@
+# Core LLM / LangChain stack
+langchain>=0.3.0
+langchain-community>=0.3.0
+langchain-huggingface>=0.1.0
+langgraph>=0.2.0
+
+# HuggingFace
+transformers>=4.45.0
+accelerate>=0.34.0
+torch>=2.2.0
+
+# Embeddings & Reranking
+sentence-transformers>=3.0.0
+
+# Vector store
+faiss-cpu>=1.8.0
+
+# BM25
+rank-bm25>=0.2.2
+
+# Dataset
+datasets>=2.20.0
+
+# Utilities
+numpy>=1.26.0
+tqdm>=4.66.0
