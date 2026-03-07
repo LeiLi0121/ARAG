@@ -99,6 +99,17 @@ python evaluate.py --predictions results/predictions.jsonl --recall-k 5
 
 ---
 
+## Current Performance
+
+在 200 条 HotpotQA 验证样本上的评估结果（`python evaluate.py`，默认 hybrid retrieval，recall@3）：
+
+| Model | Exact Match | F1 | Retrieval Recall@3 |
+|-------|-------------|-----|---------------------|
+| **Qwen2.5-3B-Instruct** | 0.2900 | 0.3910 | 0.5357 |
+| **Qwen2.5-7B-Instruct** | 0.3850 | 0.4983 | 0.7511 |
+
+---
+
 ## Configuration
 
 All settings live in `config.py` as a `Config` dataclass with sensible defaults.

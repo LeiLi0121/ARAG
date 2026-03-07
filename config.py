@@ -19,8 +19,8 @@ class Config:
 
     # ── Retrieval ─────────────────────────────────────────────────────────────
     retrieval_mode: str = "hybrid"    # "dense" | "bm25" | "hybrid"
-    retrieval_top_k: int = 10         # candidates before reranking
-    rerank_top_k: int = 3             # docs kept after reranking
+    retrieval_top_k: int = 50         # candidates before reranking
+    rerank_top_k: int = 3            # docs kept after reranking
     dense_weight: float = 0.5
     bm25_weight: float = 0.5
 

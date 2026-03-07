@@ -3,18 +3,24 @@
 # ── Retrieval decision ────────────────────────────────────────────────────────
 
 RETRIEVAL_DECISION_PROMPT = """\
-You are an AI assistant. Decide whether external document retrieval is needed to answer the following question.
+You are deciding whether to use external retrieval before answering a question.
 
 Question: {question}
 
-Retrieval IS needed when the question asks about:
-- Specific facts, events, entities, or numbers
-- Information that may have changed over time
-- Multi-hop reasoning requiring cross-document evidence
+Be retrieval-first. For fact-seeking QA, prefer retrieval unless the question can be answered purely by reasoning.
 
-Retrieval is NOT needed when:
-- The answer is general common knowledge you are fully confident about
-- The question requires only pure reasoning or math
+Respond YES if the question involves any of the following:
+- A named entity such as a person, place, organization, work, event, title, album, film, or book
+- A specific fact, attribute, date, number, profession, nationality, location, relationship, or comparison
+- Multi-hop reasoning, comparison, bridge reasoning, or the need to connect two entities
+- Information that should be verified from documents rather than memory
+
+Respond NO only if the question is clearly:
+- Pure math or symbolic reasoning
+- A logic puzzle that does not depend on outside facts
+- A generic definition or explanation that does not require retrieving specific evidence
+
+If there is any uncertainty, respond YES.
 
 Respond with exactly one word: YES or NO"""
 
@@ -46,14 +52,21 @@ Write only the refined search query, nothing else:"""
 # ── Evidence sufficiency judgment ────────────────────────────────────────────
 
 EVIDENCE_SUFFICIENCY_PROMPT = """\
-You are evaluating whether retrieved documents contain sufficient evidence to answer a question.
+You are deciding whether the retrieved documents contain enough information to produce a short factual answer.
 
 Question: {question}
 
 Retrieved Documents:
 {documents}
 
-Do the documents above contain enough information to answer the question accurately and completely?
+Respond YES if any of the following is true:
+- The documents contain the specific entity, name, date, number, or location needed to answer the question.
+- The documents provide enough context to determine a yes/no answer.
+- The documents contain the key facts for at least one of the reasoning hops needed.
+
+Respond NO only if the documents are clearly missing the core information required (e.g. the key entity is not mentioned at all).
+
+When in doubt, respond YES and let the answer step extract what it can.
 
 Respond with exactly one word: YES or NO"""
 
@@ -61,12 +74,19 @@ Respond with exactly one word: YES or NO"""
 # ── Final answer generation (with context) ───────────────────────────────────
 
 FINAL_ANSWER_PROMPT = """\
-Answer the question based solely on the provided context. Be concise and factual.
+Answer the question based solely on the provided context.
 
 Question: {question}
 
 Context:
 {context}
+
+Output rules (follow strictly):
+- Output only the final answer, no explanation.
+- If the question is yes/no, output exactly: yes or no (lowercase).
+- Prefer the shortest exact span from context (entity/date/number).
+- Do not include prefixes like "The answer is".
+- Keep the answer to at most 8 words.
 
 Answer:"""
 
@@ -74,8 +94,14 @@ Answer:"""
 # ── Final answer generation (no retrieval needed) ────────────────────────────
 
 NO_RETRIEVAL_ANSWER_PROMPT = """\
-Answer the following question based on your knowledge. Be concise and factual.
+Answer the following question based on your knowledge.
 
 Question: {question}
+
+Output rules (follow strictly):
+- Output only the final answer, no explanation.
+- If the question is yes/no, output exactly: yes or no (lowercase).
+- Prefer the shortest exact answer.
+- Keep the answer to at most 8 words.
 
 Answer:"""
