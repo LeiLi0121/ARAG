@@ -97,6 +97,29 @@ python evaluate.py
 python evaluate.py --predictions results/predictions.jsonl --recall-k 5
 ```
 
+### 4 — RL 训练与评估
+
+训练 LoRA（示例：3 epoch，dense reward，W&B 记录）：
+
+```bash
+python rl_train.py \
+  --num-epochs 3 \
+  --num-rollouts 4 \
+  --batch-size 1 \
+  --lr 1e-6 \
+  --max-train-samples 500 \
+  --train-offset 200 \
+  --wandb-project arag_rl \
+  --wandb-run-name dense-reward-v1
+```
+
+用训练好的 checkpoint 做推理并评估：
+
+```bash
+python rl_train.py --eval-only --lora-path checkpoints/epoch_3
+python evaluate.py
+```
+
 ---
 
 ## Current Performance
@@ -106,6 +129,7 @@ python evaluate.py --predictions results/predictions.jsonl --recall-k 5
 | Model | Exact Match | F1 | Retrieval Recall@3 |
 |-------|-------------|-----|---------------------|
 | **Qwen2.5-3B-Instruct** | 0.2900 | 0.3910 | 0.5357 |
+| **Qwen2.5-3B-Instruct (RL 后)** | 0.3100 | 0.4106 | 0.7444 |
 | **Qwen2.5-7B-Instruct** | 0.3850 | 0.4983 | 0.7511 |
 
 ---

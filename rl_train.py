@@ -8,32 +8,46 @@ The "old policy" log-probs are computed right after each rollout
 (snapshot of the policy at rollout time), which is equivalent to the
 PPO on-policy correction and saves ~14 GB vs keeping a second model.
 
-Reward
-------
-  reward = F1(pred, gold) - 0.05 * max(0, iterations - 1)
+Reward (per-step, dense)
+------------------------
+Each LLM call in the trajectory receives its own reward signal:
 
-The efficiency penalty gently discourages running extra retrieval
-rounds when the first round already had the right documents.
+  retrieval_decision  →  0.5 × normalized retrieval advantage
+  query_rewrite       →  1.0 × normalized retrieval advantage
+  query_refine        →  1.0 × normalized retrieval advantage
+  sufficiency_judge   →  per-step sufficiency reward  (-0.3 … +0.3)
+  answer_gen          →  1.0 × normalized answer advantage (F1)
+
+Retrieval reward = recall(gold∩retrieved / gold) × (1 / iterations)
+  → rewards finding gold supporting docs early; -0.2 if nothing found.
+Sufficiency reward = correct YES/NO judgment given gold docs known.
+Answer reward = token-level F1 between prediction and gold answer.
+
+Per-step advantages for retrieval and answer steps are normalised
+within each group of rollouts for the same question (GRPO style).
+Sufficiency rewards use their raw scale (−0.3 … +0.3) directly as
+advantages, since they have a well-defined absolute meaning.
 
 Zero changes to existing files
 -------------------------------
 LoRARecordingAgentLLM is a subclass of AgentLLM that:
   - overrides _load_model  →  adds LoRA adapters (or loads a saved checkpoint)
-  - overrides _call        →  records (formatted_prompt, response) per LLM call
+  - overrides _call        →  records (step_type, fmt_prompt, response, ctx)
+  - overrides each decision method → sets _pending_step_type / _pending_context
 
 Everything else (pipeline.py, agent.py, run_baseline.py, …) is untouched.
 
 Usage
 -----
 Training:
-    python rl_train.py
-    python rl_train.py --num-rollouts 4 --batch-size 2 --num-epochs 3
+    python rl_train.py --wandb-project my_proj --wandb-run-name run1
+    python rl_train.py --num-rollouts 4 --batch-size 1 --lr 1e-6
 
 Evaluate a saved checkpoint:
     python rl_train.py --eval-only --lora-path checkpoints/epoch_2
 
 Memory guidance (A100 40 GB):
-    Qwen2.5-7B BF16 ≈ 14 GB → safe with LoRA rank 16, batch_size 2, num_rollouts 4.
+    Qwen2.5-7B BF16 ≈ 14 GB → safe with LoRA rank 16, batch_size 1, num_rollouts 4.
     Raise batch_size / rank only if VRAM allows.
 """
 
@@ -65,10 +79,10 @@ from agent import AgentLLM
 from config import Config, DEFAULT_CONFIG
 from dataset import load_hotpotqa
 from pipeline import AgenticRAGPipeline
-from retriever import BM25Retriever, DenseRetriever, HybridRetriever, Reranker
+from retriever import BM25Retriever, DenseRetriever, Document, HybridRetriever, Reranker
 
 
-# ── Reward helpers ─────────────────────────────────────────────────────────────
+# ── Text normalisation ─────────────────────────────────────────────────────────
 
 def _normalize(text: str) -> str:
     text = text.lower()
@@ -80,6 +94,8 @@ def _normalize(text: str) -> str:
 def f1_score(pred: str, gold: str) -> float:
     pt = _normalize(pred).split()
     gt = _normalize(gold).split()
+    if not pt or not gt:
+        return 0.0
     common = Counter(pt) & Counter(gt)
     n = sum(common.values())
     if n == 0:
@@ -88,24 +104,85 @@ def f1_score(pred: str, gold: str) -> float:
     return 2 * p * r / (p + r)
 
 
-def compute_reward(pred: str, gold: str, iterations: int) -> float:
-    """F1 answer reward with a small efficiency penalty for extra retrieval rounds."""
-    return f1_score(pred, gold) - 0.05 * max(0, iterations - 1)
+# ── Per-step reward functions ──────────────────────────────────────────────────
+
+def retrieval_quality_reward(
+    retrieved_doc_ids: List[str],
+    gold_titles: List[str],
+    iterations: int,
+) -> float:
+    """
+    Reward for the query-writing steps.
+
+    - Partial recall of gold supporting docs × efficiency bonus (1/iterations).
+    - Returns -0.2 when no gold doc was found at all (penalises skipping retrieval).
+    - Returns 0.0 when gold_titles is empty (non-factoid questions).
+    """
+    if not gold_titles:
+        return 0.0
+    gold_set = set(gold_titles)
+    found = gold_set & set(retrieved_doc_ids)
+    if not found:
+        return -0.2
+    recall = len(found) / len(gold_set)
+    efficiency = 1.0 / max(iterations, 1)   # iter=1 → 1.0, iter=2 → 0.5, iter=3 → 0.33
+    return recall * efficiency
+
+
+def sufficiency_reward_for_step(
+    retrieved_doc_ids_at_step: List[str],
+    gold_titles: List[str],
+    response_text: str,
+) -> float:
+    """
+    Reward for a single judge_sufficiency call.
+
+    Uses the snapshot of retrieved docs at the moment of this call to determine
+    ground-truth sufficiency, then compares to what the model actually output.
+
+    Reward table:
+      all gold found  + model says YES  →  +0.3  (correct stop)
+      not all found   + model says NO   →  +0.2  (correct continue)
+      not all found   + model says YES  →  -0.3  (premature stop — worst case)
+      all gold found  + model says NO   →  -0.1  (unnecessary extra iteration)
+    """
+    if not gold_titles:
+        return 0.0
+    gold_set = set(gold_titles)
+    all_found = gold_set.issubset(set(retrieved_doc_ids_at_step))
+    model_says_yes = response_text.strip().upper().startswith("YES")
+
+    if all_found and model_says_yes:
+        return +0.3
+    if not all_found and not model_says_yes:
+        return +0.2
+    if not all_found and model_says_yes:
+        return -0.3
+    return -0.1   # all_found but model says NO
 
 
 # ── LoRA + recording subclass ──────────────────────────────────────────────────
 
 class LoRARecordingAgentLLM(AgentLLM):
     """
-    Subclass of AgentLLM that adds two capabilities without touching the
+    Subclass of AgentLLM that adds three capabilities without touching the
     original class:
 
     1. Wraps the underlying model with LoRA adapters (trainable parameters
        only, base model is frozen).
-    2. Records every (formatted_prompt, response) pair produced during a
-       pipeline episode so the GRPO loss can be computed over the whole
-       trajectory.
+    2. Records every (step_type, formatted_prompt, response, context) tuple
+       produced during a pipeline episode.
+    3. Overrides each decision method to tag the step type and capture
+       a snapshot of the relevant context (e.g. retrieved doc ids) so that
+       per-step reward functions can be evaluated after the episode ends.
     """
+
+    # Step-type constants
+    STEP_RETRIEVAL_DECISION = "retrieval_decision"
+    STEP_QUERY_REWRITE      = "query_rewrite"
+    STEP_QUERY_REFINE       = "query_refine"
+    STEP_SUFFICIENCY_JUDGE  = "sufficiency_judge"
+    STEP_ANSWER_GEN         = "answer_gen"
 
     def __init__(
         self,
@@ -114,20 +191,19 @@ class LoRARecordingAgentLLM(AgentLLM):
         lora_alpha: int = 32,
         lora_path: Optional[str] = None,
     ):
-        # Store LoRA hyper-params before calling super().__init__,
-        # which internally calls _load_model.
         self._lora_rank = lora_rank
         self._lora_alpha = lora_alpha
         self._lora_path = lora_path
 
-        # Exposed after _load_model so the trainer can access them directly.
         self.raw_model: Optional[torch.nn.Module] = None
         self.raw_tokenizer: Optional[AutoTokenizer] = None
 
-        # Trajectory buffer: list of (formatted_prompt, response) strings.
-        self.trajectory: List[Tuple[str, str]] = []
+        # trajectory: list of (step_type, fmt_prompt, response, context_dict)
+        self.trajectory: List[Tuple[str, str, str, dict]] = []
+        self._pending_step_type: str = "unknown"
+        self._pending_context: dict = {}
 
-        super().__init__(config)   # ← triggers _load_model
+        super().__init__(config)
 
     # ── Override: model loading ────────────────────────────────────────────────
 
@@ -151,12 +227,11 @@ class LoRARecordingAgentLLM(AgentLLM):
                 task_type=TaskType.CAUSAL_LM,
                 r=self._lora_rank,
                 lora_alpha=self._lora_alpha,
-                # Target all linear projections in Qwen2/Llama-style models.
                 target_modules=[
                     "q_proj", "k_proj", "v_proj", "o_proj",
                     "gate_proj", "up_proj", "down_proj",
                 ],
-                lora_dropout=0.0,   # 0 keeps log-probs deterministic
+                lora_dropout=0.0,
                 bias="none",
             )
             model = get_peft_model(model, lora_cfg)
@@ -176,24 +251,61 @@ class LoRARecordingAgentLLM(AgentLLM):
         )
         self.chat_model = ChatHuggingFace(llm=HuggingFacePipeline(pipeline=pipe))
 
-    # ── Override: record every LLM call ───────────────────────────────────────
+    # ── Override: record every LLM call with step type ────────────────────────
 
     def _call(self, prompt: str) -> str:
         response = self.chat_model.invoke([HumanMessage(content=prompt)]).content.strip()
 
-        # Reconstruct the exact formatted text the model saw during generation.
-        # ChatHuggingFace applies the same template internally; mirroring it here
-        # ensures our log-prob token boundaries are correct.
         fmt_prompt = self.raw_tokenizer.apply_chat_template(
             [{"role": "user", "content": prompt}],
             tokenize=False,
             add_generation_prompt=True,
         )
-        self.trajectory.append((fmt_prompt, response))
+
+        self.trajectory.append((
+            self._pending_step_type,
+            fmt_prompt,
+            response,
+            dict(self._pending_context),
+        ))
+
+        # Reset pending tags
+        self._pending_step_type = "unknown"
+        self._pending_context = {}
         return response
+
+    # ── Overrides: tag step type before each call ──────────────────────────────
+
+    def decide_retrieval(self, question: str) -> bool:
+        self._pending_step_type = self.STEP_RETRIEVAL_DECISION
+        self._pending_context = {}
+        return super().decide_retrieval(question)
+
+    def rewrite_query(self, question: str) -> str:
+        self._pending_step_type = self.STEP_QUERY_REWRITE
+        self._pending_context = {}
+        return super().rewrite_query(question)
+
+    def refine_query(self, question: str, previous_query: str, documents: List[Document]) -> str:
+        self._pending_step_type = self.STEP_QUERY_REFINE
+        self._pending_context = {"retrieved_doc_ids": [d.doc_id for d in documents]}
+        return super().refine_query(question, previous_query, documents)
+
+    def judge_sufficiency(self, question: str, documents: List[Document]) -> bool:
+        self._pending_step_type = self.STEP_SUFFICIENCY_JUDGE
+        # Snapshot the retrieved doc ids AT THIS MOMENT (before any further retrieval)
+        self._pending_context = {"retrieved_doc_ids": [d.doc_id for d in documents]}
+        return super().judge_sufficiency(question, documents)
+
+    def generate_answer(self, question: str, documents: List[Document]) -> str:
+        self._pending_step_type = self.STEP_ANSWER_GEN
+        self._pending_context = {"retrieved_doc_ids": [d.doc_id for d in documents]}
+        return super().generate_answer(question, documents)
 
     def clear_trajectory(self) -> None:
         self.trajectory = []
+        self._pending_step_type = "unknown"
+        self._pending_context = {}
 
 
 # ── Log-probability computation ────────────────────────────────────────────────
@@ -207,13 +319,9 @@ def _token_log_probs(
     """
     Returns per-token log-probabilities of `response` conditioned on
     `fmt_prompt`.  Shape: (n_response_tokens,).
-
-    Works in whatever grad/no-grad context the caller sets up.
     """
     device = next(model.parameters()).device
 
-    # Tokenise prompt and full sequence separately (chat template already
-    # contains the right special tokens, so add_special_tokens=False).
     prompt_ids = tokenizer(
         fmt_prompt, return_tensors="pt", add_special_tokens=False
     ).input_ids
@@ -223,8 +331,8 @@ def _token_log_probs(
 
     n_prompt = prompt_ids.shape[1]
 
-    logits = model(full_ids).logits[0]          # (L, vocab)
-    resp_logits = logits[n_prompt - 1 : -1]     # predicts tokens [n_prompt:]
+    logits = model(full_ids).logits[0]
+    resp_logits = logits[n_prompt - 1 : -1]
     resp_ids = full_ids[0, n_prompt:]
 
     if resp_ids.numel() == 0:
@@ -236,12 +344,10 @@ def _token_log_probs(
 
 @torch.no_grad()
 def compute_old_log_probs(model, tokenizer, fmt_prompt, response):
-    """Snapshot: no gradient, used right after each rollout."""
     return _token_log_probs(model, tokenizer, fmt_prompt, response)
 
 
 def compute_new_log_probs(model, tokenizer, fmt_prompt, response):
-    """Training forward pass: gradients flow through LoRA parameters."""
     return _token_log_probs(model, tokenizer, fmt_prompt, response)
 
 
@@ -252,10 +358,12 @@ def run_rollout(
     agent: LoRARecordingAgentLLM,
     question: str,
     gold_answer: str,
+    gold_titles: List[str],
 ) -> Dict:
     """
     Runs one complete pipeline episode and returns the trajectory with
-    old log-probs already computed (snapshot of the current policy).
+    old log-probs already computed (snapshot of the current policy),
+    plus per-step rewards derived from gold supporting doc titles.
     """
     agent.clear_trajectory()
     agent.raw_model.eval()
@@ -263,22 +371,54 @@ def run_rollout(
     with torch.no_grad():
         result = pipeline.run(question)
 
-    # Compute old log-probs immediately after generation (policy snapshot).
+    retrieved_ids = result["retrieved_doc_ids"]
+    iterations = result["iterations"]
+
+    # Compute old log-probs immediately (policy snapshot)
     old_lps = [
         compute_old_log_probs(agent.raw_model, agent.raw_tokenizer, fp, r)
-        for fp, r in agent.trajectory
+        for _, fp, r, _ in agent.trajectory
     ]
 
+    # Rollout-level rewards (used for GRPO normalisation)
+    retr_reward = (
+        retrieval_quality_reward(retrieved_ids, gold_titles, iterations)
+        if iterations > 0
+        else -0.2   # penalise skipping retrieval entirely
+    )
+    ans_reward = f1_score(result["answer"], gold_answer)
+
+    # Per-step reward: only sufficiency_judge steps have a step-specific value;
+    # other steps use the rollout-level advantage computed in grpo_step.
+    step_rewards: List[Optional[float]] = []
+    for step_type, _fp, response, ctx in agent.trajectory:
+        if step_type == LoRARecordingAgentLLM.STEP_SUFFICIENCY_JUDGE:
+            step_rewards.append(sufficiency_reward_for_step(
+                ctx.get("retrieved_doc_ids", []),
+                gold_titles,
+                response,
+            ))
+        else:
+            step_rewards.append(None)   # will use rollout-level advantage
+
     return {
-        "trajectory": list(agent.trajectory),   # [(fmt_prompt, response), ...]
-        "old_log_probs": old_lps,                # [Tensor(n_tokens), ...]
-        "reward": compute_reward(result["answer"], gold_answer, result["iterations"]),
+        "trajectory": list(agent.trajectory),   # [(step_type, fmt_prompt, response, ctx)]
+        "old_log_probs": old_lps,
+        "step_rewards": step_rewards,
+        "retrieval_reward": retr_reward,
+        "answer_reward": ans_reward,
         "answer": result["answer"],
-        "iterations": result["iterations"],
+        "iterations": iterations,
     }
 
 
 # ── GRPO loss + backward ────────────────────────────────────────────────────────
+
+def _normalize_rewards(rewards: torch.Tensor) -> torch.Tensor:
+    if rewards.std() < 1e-8:
+        return torch.zeros_like(rewards)
+    return (rewards - rewards.mean()) / (rewards.std() + 1e-8)
+
 
 def grpo_step(
     model: torch.nn.Module,
@@ -287,58 +427,82 @@ def grpo_step(
     clip_eps: float = 0.2,
 ) -> Tuple[float, int]:
     """
-    Computes the GRPO (PPO-clip) loss for one group of rollouts and calls
-    .backward() for each (prompt, response) pair immediately (memory-efficient:
-    we never hold the full computation graph of all pairs simultaneously).
+    Per-step GRPO loss.
 
-    Returns (total_loss_value, number_of_pairs_processed).
-    The caller should call optimizer.step() and optimizer.zero_grad() around
-    calls to this function.
+    Advantage assignment by step type:
+      query_rewrite / query_refine  →  normalised retrieval advantage
+      answer_gen                    →  normalised answer advantage (F1)
+      retrieval_decision            →  0.5 × normalised retrieval advantage
+      sufficiency_judge             →  raw per-step sufficiency reward
+      unknown / other               →  skipped
+
+    .backward() is called immediately after each pair to avoid holding
+    the full computation graph in memory.
     """
-    rewards = torch.tensor([r["reward"] for r in rollouts], dtype=torch.float32)
-    if rewards.std() < 1e-8:
-        # All rollouts identical → no gradient signal for this question.
-        return 0.0, 0
+    retr_rewards = torch.tensor(
+        [r["retrieval_reward"] for r in rollouts], dtype=torch.float32
+    )
+    ans_rewards = torch.tensor(
+        [r["answer_reward"] for r in rollouts], dtype=torch.float32
+    )
 
-    norm_r = (rewards - rewards.mean()) / (rewards.std() + 1e-8)
+    norm_retr = _normalize_rewards(retr_rewards)
+    norm_ans  = _normalize_rewards(ans_rewards)
 
     total_loss = 0.0
     n_pairs = 0
 
-    for rollout, adv in zip(rollouts, norm_r):
-        adv_val = adv.item()
+    for rollout, retr_adv, ans_adv in zip(rollouts, norm_retr, norm_ans):
+        retr_adv_val = retr_adv.item()
+        ans_adv_val  = ans_adv.item()
 
-        for (fmt_prompt, response), old_lp in zip(
-            rollout["trajectory"], rollout["old_log_probs"]
+        for (step_type, fmt_prompt, response, _ctx), old_lp, step_r in zip(
+            rollout["trajectory"],
+            rollout["old_log_probs"],
+            rollout["step_rewards"],
         ):
             if not response.strip() or old_lp.numel() == 0:
                 continue
 
-            # Use eval mode so LoRA dropout (=0) is consistent; gradients
-            # still flow through LoRA weights in eval mode.
+            # ── Assign advantage ──────────────────────────────────────────────
+            if step_type == LoRARecordingAgentLLM.STEP_ANSWER_GEN:
+                adv = ans_adv_val
+            elif step_type in (
+                LoRARecordingAgentLLM.STEP_QUERY_REWRITE,
+                LoRARecordingAgentLLM.STEP_QUERY_REFINE,
+            ):
+                adv = retr_adv_val
+            elif step_type == LoRARecordingAgentLLM.STEP_RETRIEVAL_DECISION:
+                adv = retr_adv_val * 0.5
+            elif step_type == LoRARecordingAgentLLM.STEP_SUFFICIENCY_JUDGE:
+                if step_r is None:
+                    continue
+                adv = step_r   # raw reward — scale is ±0.3, no further normalisation
+            else:
+                continue   # unknown step, skip
+
             model.eval()
             new_lp = compute_new_log_probs(model, tokenizer, fmt_prompt, response)
-
             if new_lp.numel() == 0:
                 continue
 
             n = min(new_lp.numel(), old_lp.numel())
-            new_lp = new_lp[:n]
-            old_lp_det = old_lp[:n].detach().to(new_lp.device)
+            new_lp      = new_lp[:n]
+            old_lp_det  = old_lp[:n].detach().to(new_lp.device)
 
-            ratio = (new_lp - old_lp_det).exp()
-            surr1 = ratio * adv_val
-            surr2 = ratio.clamp(1.0 - clip_eps, 1.0 + clip_eps) * adv_val
-            loss = -torch.min(surr1, surr2).mean()
+            ratio  = (new_lp - old_lp_det).exp()
+            surr1  = ratio * adv
+            surr2  = ratio.clamp(1.0 - clip_eps, 1.0 + clip_eps) * adv
+            loss   = -torch.min(surr1, surr2).mean()
 
-            loss.backward()    # accumulate gradients; no full-graph retained
+            loss.backward()
             total_loss += loss.item()
-            n_pairs += 1
+            n_pairs    += 1
 
     return total_loss, n_pairs
 
 
-# ── Retriever factory (mirrors run_baseline.py) ────────────────────────────────
+# ── Retriever factory ──────────────────────────────────────────────────────────
 
 def _load_retriever(config: Config):
     dense = DenseRetriever(config.embedding_model_name, device=config.embedding_device)
@@ -358,8 +522,8 @@ def train(
     config: Config,
     num_epochs: int = 3,
     num_rollouts: int = 4,
-    batch_size: int = 4,
-    lr: float = 5e-6,
+    batch_size: int = 1,
+    lr: float = 1e-6,
     lora_rank: int = 16,
     lora_alpha: int = 32,
     clip_eps: float = 0.2,
@@ -376,9 +540,6 @@ def train(
 
     # ── Dataset ────────────────────────────────────────────────────────────────
     print("── Loading dataset ─────────────────────────────────────────────────")
-    # Load offset + max_train_samples items, then slice from offset.
-    # This lets training and evaluation use non-overlapping windows of the
-    # same split (e.g. eval uses [0, 200), training uses [200, 500)).
     all_samples = load_hotpotqa(
         split=config.hotpotqa_split,
         max_samples=train_offset + max_train_samples,
@@ -386,7 +547,7 @@ def train(
     samples = all_samples[train_offset:]
     print(f"  {len(samples)} training samples (offset={train_offset})\n")
 
-    # ── Retriever (shared, frozen throughout training) ─────────────────────────
+    # ── Retriever ──────────────────────────────────────────────────────────────
     print("── Loading retriever ───────────────────────────────────────────────")
     retriever = _load_retriever(config)
     reranker = Reranker(config.reranker_model_name) if config.use_reranker else None
@@ -402,7 +563,6 @@ def train(
     )
     pipeline = AgenticRAGPipeline(agent, retriever, reranker, config)
 
-    # Only LoRA parameters are trainable; base model is frozen by PEFT.
     optimizer = AdamW(
         [p for p in agent.raw_model.parameters() if p.requires_grad],
         lr=lr,
@@ -412,7 +572,7 @@ def train(
     log_path = Path(save_dir) / "train_log.jsonl"
     global_step = 0
 
-    # ── WandB (optional) ──────────────────────────────────────────────────────
+    # ── WandB ──────────────────────────────────────────────────────────────────
     use_wandb = _WANDB_AVAILABLE and wandb_project is not None
     if use_wandb:
         wandb.init(
@@ -431,6 +591,7 @@ def train(
                 "max_train_samples": max_train_samples,
                 "train_offset": train_offset,
                 "max_iterations": config.max_iterations,
+                "reward": "dense_per_step",
             },
         )
         print(f"  WandB run: {wandb.run.url}\n")
@@ -440,8 +601,10 @@ def train(
     print("\n── Training ─────────────────────────────────────────────────────────")
     for epoch in range(num_epochs):
         random.shuffle(samples)
-        epoch_rewards: List[float] = []
-        epoch_losses: List[float] = []
+
+        epoch_retr_rewards: List[float] = []
+        epoch_ans_rewards:  List[float] = []
+        epoch_losses:       List[float] = []
 
         pbar = tqdm(
             range(0, len(samples), batch_size),
@@ -451,24 +614,27 @@ def train(
             batch = samples[batch_start : batch_start + batch_size]
             optimizer.zero_grad()
 
-            batch_loss = 0.0
-            batch_mean_reward = 0.0
+            batch_loss       = 0.0
+            batch_retr_r     = 0.0
+            batch_ans_r      = 0.0
 
             for sample in batch:
-                question = sample["question"]
-                gold = sample["answer"]
+                question     = sample["question"]
+                gold         = sample["answer"]
+                gold_titles  = sample.get("supporting_facts", {}).get("title", [])
 
-                # Sample G rollouts for this question.
                 rollouts = [
-                    run_rollout(pipeline, agent, question, gold)
+                    run_rollout(pipeline, agent, question, gold, gold_titles)
                     for _ in range(num_rollouts)
                 ]
 
-                mean_r = sum(r["reward"] for r in rollouts) / num_rollouts
-                batch_mean_reward += mean_r
-                epoch_rewards.append(mean_r)
+                mean_retr = sum(r["retrieval_reward"] for r in rollouts) / num_rollouts
+                mean_ans  = sum(r["answer_reward"]    for r in rollouts) / num_rollouts
+                batch_retr_r += mean_retr
+                batch_ans_r  += mean_ans
+                epoch_retr_rewards.append(mean_retr)
+                epoch_ans_rewards.append(mean_ans)
 
-                # GRPO gradient accumulation (backward called inside grpo_step).
                 loss_val, n_pairs = grpo_step(
                     agent.raw_model, agent.raw_tokenizer, rollouts, clip_eps
                 )
@@ -476,7 +642,6 @@ def train(
                 if loss_val:
                     epoch_losses.append(loss_val)
 
-            # Gradient clip + optimizer step.
             torch.nn.utils.clip_grad_norm_(
                 [p for p in agent.raw_model.parameters() if p.requires_grad],
                 max_norm=1.0,
@@ -484,38 +649,50 @@ def train(
             optimizer.step()
             global_step += 1
 
-            mean_r_batch = batch_mean_reward / len(batch)
-            pbar.set_postfix(loss=f"{batch_loss / len(batch):.4f}", reward=f"{mean_r_batch:.4f}")
+            mean_retr_batch = batch_retr_r / len(batch)
+            mean_ans_batch  = batch_ans_r  / len(batch)
+            mean_loss_batch = batch_loss   / len(batch)
+
+            pbar.set_postfix(
+                loss=f"{mean_loss_batch:.4f}",
+                retr_r=f"{mean_retr_batch:.3f}",
+                ans_r=f"{mean_ans_batch:.3f}",
+            )
 
             log_entry = {
                 "epoch": epoch + 1,
                 "step": global_step,
-                "loss": round(batch_loss / len(batch), 6),
-                "mean_reward": round(mean_r_batch, 4),
+                "loss": round(mean_loss_batch, 6),
+                "mean_retrieval_reward": round(mean_retr_batch, 4),
+                "mean_answer_reward": round(mean_ans_batch, 4),
             }
             with open(log_path, "a") as f:
                 f.write(json.dumps(log_entry) + "\n")
+
             if use_wandb:
                 wandb.log({
-                    "train/loss": log_entry["loss"],
-                    "train/mean_reward": log_entry["mean_reward"],
+                    "train/loss":                    log_entry["loss"],
+                    "train/rewards/retrieval_reward": log_entry["mean_retrieval_reward"],
+                    "train/rewards/answer_reward":   log_entry["mean_answer_reward"],
                     "epoch": epoch + 1,
                 }, step=global_step)
 
-        avg_r = sum(epoch_rewards) / max(len(epoch_rewards), 1)
-        avg_l = sum(epoch_losses) / max(len(epoch_losses), 1)
+        avg_retr = sum(epoch_retr_rewards) / max(len(epoch_retr_rewards), 1)
+        avg_ans  = sum(epoch_ans_rewards)  / max(len(epoch_ans_rewards),  1)
+        avg_loss = sum(epoch_losses)       / max(len(epoch_losses),       1)
         print(
             f"  Epoch {epoch + 1} complete │ "
-            f"avg_reward={avg_r:.4f} │ avg_loss={avg_l:.6f}"
+            f"avg_retr_r={avg_retr:.4f} │ avg_ans_r={avg_ans:.4f} │ avg_loss={avg_loss:.6f}"
         )
+
         if use_wandb:
             wandb.log({
-                "epoch/avg_reward": avg_r,
-                "epoch/avg_loss": avg_l,
+                "epoch/avg_retrieval_reward": avg_retr,
+                "epoch/avg_answer_reward":    avg_ans,
+                "epoch/avg_loss":             avg_loss,
                 "epoch": epoch + 1,
             }, step=global_step)
 
-        # Save LoRA checkpoint after each epoch.
         ckpt_dir = Path(save_dir) / f"epoch_{epoch + 1}"
         agent.raw_model.save_pretrained(str(ckpt_dir))
         agent.raw_tokenizer.save_pretrained(str(ckpt_dir))
@@ -533,10 +710,6 @@ def evaluate(
     lora_path: str,
     max_eval_samples: int = 200,
 ) -> None:
-    """
-    Load a trained LoRA checkpoint and run the full pipeline on the eval set.
-    Writes predictions.jsonl + samples.jsonl → then run `python evaluate.py`.
-    """
     Path(config.results_dir).mkdir(parents=True, exist_ok=True)
 
     print("── Loading dataset ─────────────────────────────────────────────────")
@@ -577,7 +750,7 @@ def evaluate(
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(
-        description="GRPO + LoRA training for Agentic RAG",
+        description="GRPO + LoRA training for Agentic RAG (dense per-step rewards)",
         formatter_class=argparse.ArgumentDefaultsHelpFormatter,
     )
 
@@ -590,49 +763,31 @@ if __name__ == "__main__":
     parser.add_argument("--max-iterations", type=int, default=DEFAULT_CONFIG.max_iterations)
 
     # Mode
-    parser.add_argument(
-        "--eval-only", action="store_true",
-        help="Skip training; run inference with a saved LoRA checkpoint.",
-    )
-    parser.add_argument(
-        "--lora-path", default=None,
-        help="LoRA checkpoint directory (required for --eval-only; "
-             "optional to resume training from a checkpoint).",
-    )
+    parser.add_argument("--eval-only", action="store_true")
+    parser.add_argument("--lora-path", default=None)
 
     # Training hyper-parameters
     parser.add_argument("--num-epochs", type=int, default=3)
-    parser.add_argument(
-        "--num-rollouts", type=int, default=4,
-        help="G: rollouts per question per gradient step",
-    )
-    parser.add_argument(
-        "--batch-size", type=int, default=4,
-        help="Questions per gradient step",
-    )
-    parser.add_argument("--lr", type=float, default=5e-6)
+    parser.add_argument("--num-rollouts", type=int, default=4,
+                        help="G: rollouts per question per gradient step")
+    parser.add_argument("--batch-size", type=int, default=1,
+                        help="Questions per gradient step (default 1 for stability)")
+    parser.add_argument("--lr", type=float, default=1e-6,
+                        help="Learning rate (default 1e-6; lower than before for stability)")
     parser.add_argument("--lora-rank", type=int, default=16)
     parser.add_argument("--lora-alpha", type=int, default=32)
     parser.add_argument("--clip-eps", type=float, default=0.2)
     parser.add_argument("--max-train-samples", type=int, default=500)
     parser.add_argument(
         "--train-offset", type=int, default=200,
-        help="Skip the first N samples of the split for training, so training "
-             "and evaluation windows do not overlap. Default 200 keeps eval "
-             "on [0,200) and trains on [200, 200+max_train_samples).",
+        help="Skip first N samples so training/eval windows do not overlap.",
     )
     parser.add_argument("--max-eval-samples", type=int, default=200)
     parser.add_argument("--save-dir", default="checkpoints")
 
     # WandB
-    parser.add_argument(
-        "--wandb-project", default=None,
-        help="WandB project name. Omit to disable WandB logging.",
-    )
-    parser.add_argument(
-        "--wandb-run-name", default=None,
-        help="WandB run name (optional, auto-generated if not set).",
-    )
+    parser.add_argument("--wandb-project", default=None)
+    parser.add_argument("--wandb-run-name", default=None)
 
     args = parser.parse_args()
 
